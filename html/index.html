@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Route Posts</title>
+<style>
+:root{--blue:#0b3f9d;--bg:#f2f4f8;--card:#fff;--text:#1d2433;--muted:#6b7280;--red:#dc2626;--radius:12px}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,"Segoe UI",Tahoma,sans-serif;background:var(--bg);color:var(--text)}
+header{background:var(--blue);color:#fff;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 20px;position:sticky;top:0;z-index:5}
+header a.brand{color:#fff;text-decoration:none;font-weight:700;font-size:1.2rem}
+nav a{color:#fff;margin-inline-start:16px;text-decoration:none;opacity:.9}
+nav a:hover{opacity:1;text-decoration:underline}
+main{max-width:640px;margin:24px auto;padding:0 16px}
+.card{background:var(--card);border-radius:var(--radius);padding:16px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+h2{margin:0 0 12px;font-size:1.2rem}
+input,textarea,select{width:100%;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;font:inherit;margin-bottom:10px;background:#fff}
+textarea{min-height:80px;resize:vertical}
+button{background:var(--blue);color:#fff;border:0;border-radius:8px;padding:9px 16px;font:inherit;cursor:pointer}
+button:disabled{opacity:.6;cursor:not-allowed}
+button.secondary{background:#e5e7eb;color:var(--text)}
+button.danger{background:var(--red)}
+button.link{background:none;color:var(--blue);padding:0;margin-inline-end:12px}
+button.danger-text{color:var(--red)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.spread{justify-content:space-between}
+.end{justify-content:flex-end}
+.muted{color:var(--muted);font-size:.9rem}
+.post-body{white-space:pre-wrap;margin:8px 0;word-break:break-word}
+.post img,.comment img{max-width:100%;border-radius:8px;margin-top:8px}
+.error{color:var(--red);margin:0 0 10px}
+.center{text-align:center}
+.comment{border-top:1px solid #eee;padding:10px 0}
+.auth-box{max-width:380px;margin:40px auto}
+.auth-box p{text-align:center}
+.avatar{width:72px;height:72px;border-radius:50%;object-fit:cover;display:block;margin:0 auto 8px}
+.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;padding:16px;z-index:10}
+.modal{background:#fff;border-radius:var(--radius);padding:20px;width:min(480px,100%)}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#1d2433;color:#fff;padding:10px 18px;border-radius:8px;z-index:20}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.development.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.development.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js"></script>
+
+<script type="text/babel">
+const { useState, useEffect, useCallback } = React;
+
+/* ============================================================
+   إعدادات الـ API — لو المسار أو أسماء الحقول مختلفة عدّلها هنا
+   ============================================================ */
+const API = 'https://route-posts.routemisr.com/api/v1';
+const PUBLIC_PAGES = ['login', 'signup'];
+
+/* ---------- أدوات ---------- */
+const fmtDate = d => d ? new Date(d).toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }) : '';
+const idOf = o => o?._id ?? o?.id;
+const isMine = (owner, me) => !!me && String(owner?._id ?? owner?.id) === String(idOf(me));
+
+async function api(path, { method = 'GET', body, form, auth = true } = {}) {
+  const headers = {};
+  const token = localStorage.getItem('token');
+  if (auth && token) headers.Authorization = `Bearer ${token}`;
+  let payload;
+  if (form) payload = form;
+  else if (body) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
+
+  let res;
+  try { res = await fetch(API + path, { method, headers, body: payload }); }
+  catch { throw new Error('تعذر الاتصال بالسيرفر'); }
+
+  const json = await res.json().catch(() => ({}));
+  if (res.status === 401 && auth) {
+    localStorage.removeItem('token');
+    window.dispatchEvent(new Event('auth-expired'));
+    throw new Error('انتهت الجلسة، سجّل دخولك تاني');
+  }
+  if (!res.ok || json.success === false) {
+    throw new Error(json.errors?.length ? json.errors.join('، ') : (json.message || `خطأ ${res.status}`));
+  }
+  return json;
+}
+
+// لو فيه صورة بيتبعت multipart، غير كده JSON
+function buildPayload(fd) {
+  const file = fd.get('image');
+  if (file && file.size) return { form: fd };
+  fd.delete('image');
+  return { body: Object.fromEntries(fd) };
+}
+
+function useHash() {
+  const [hash, setHash] = useState(location.hash);
+  useEffect(() => {
+    const f = () => setHash(location.hash);
+    window.addEventListener('hashchange', f);
+    return () => window.removeEventListener('hashchange', f);
+  }, []);
+  return hash;
+}
+
+/* ---------- نافذة تعديل النص ---------- */
+function TextModal({ title, initial, onSave, onCancel }) {
+  const [text, setText] = useState(initial ?? '');
+  return (
+    <div className="modal-backdrop" onClick={onCancel}>
+      <div className="modal" onClick={e => e.stopPropagation()}>
+        <h2>{title}</h2>
+        <textarea value={text} onChange={e => setText(e.target.value)} autoFocus />
+        <div className="row end">
+          <button type="button" className="secondary" onClick={onCancel}>إلغاء</button>
+          <button type="button" disabled={!text.trim()} onClick={() => onSave(text.trim())}>حفظ</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+   المصادقة
+   ============================================================ */
+function Login({ onAuth }) {
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e) {
+    e.preventDefault();
+    const form = e.currentTarget;
+    setError(''); setBusy(true);
+    try {
+      const json = await api('/users/signin', { method: 'POST', auth: false, body: Object.fromEntries(new FormData(form)) });
+      onAuth(json.data.token);
+    } catch (err) { setError(err.message); setBusy(false); }
+  }
+
+  return (
+    <div className="card auth-box">
+      <h2 className="center">تسجيل الدخول</h2>
+      <form onSubmit={submit}>
+        <input name="email" type="email" placeholder="الإيميل" required />
+        <input name="password" type="password" placeholder="الباسورد" required />
+        {error && <p className="error">{error}</p>}
+        <button disabled={busy} style={{ width: '100%' }}>دخول</button>
+      </form>
+      <p className="muted">مش عندك حساب؟ <a href="#/signup">سجّل دلوقتي</a></p>
+    </div>
+  );
+}
+
+function Signup({ onAuth }) {
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e) {
+    e.preventDefault();
+    const form = e.currentTarget;
+    setError(''); setBusy(true);
+    try {
+      const json = await api('/users/signup', { method: 'POST', auth: false, body: Object.fromEntries(new FormData(form)) });
+      onAuth(json.data.token);
+    } catch (err) { setError(err.message); setBusy(false); }
+  }
+
+  return (
+    <div className="card auth-box">
+      <h2 className="center">حساب جديد</h2>
+      <form onSubmit={submit}>
+        <input name="name" placeholder="الاسم" required />
+        <input name="email" type="email" placeholder="الإيميل" required />
+        <input name="password" type="password" placeholder="الباسورد" required />
+        <input name="rePassword" type="password" placeholder="تأكيد الباسورد" required />
+        <input name="dateOfBirth" type="date" required />
+        <select name="gender" required>
+          <option value="male">ذكر</option>
+          <option value="female">أنثى</option>
+        </select>
+        {error && <p className="error">{error}</p>}
+        <button disabled={busy} style={{ width: '100%' }}>تسجيل</button>
+      </form>
+      <p className="muted">عندك حساب؟ <a href="#/login">ادخل من هنا</a></p>
+    </div>
+  );
+}
+
+function ChangePassword({ onTokenRotated, notify, navigate }) {
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e) {
+    e.preventDefault();
+    const form = e.currentTarget;
+    setError(''); setBusy(true);
+    try {
+      const json = await api('/users/change-password', { method: 'PATCH', body: Object.fromEntries(new FormData(form)) });
+      if (json.data?.token) onTokenRotated(json.data.token);
+      form.reset();
+      notify('تم تغيير الباسورد بنجاح');
+      navigate('profile');
+    } catch (err) { setError(err.message); }
+    setBusy(false);
+  }
+
+  return (
+    <div className="card auth-box">
+      <h2 className="center">تغيير الباسورد</h2>
+      <form onSubmit={submit}>
+        <input name="password" type="password" placeholder="الباسورد الحالي" required />
+        <input name="newPassword" type="password" placeholder="الباسورد الجديد" required />
+        <input name="rePassword" type="password" placeholder="تأكيد الباسورد الجديد" required />
+        {error && <p className="error">{error}</p>}
+        <button disabled={busy} style={{ width: '100%' }}>حفظ</button>
+      </form>
+      <p className="muted"><a href="#/profile">رجوع للبروفايل</a></p>
+    </div>
+  );
+}
+
+/* ============================================================
+   البوستات
+   ============================================================ */
+function Composer({ onPosted, notify }) {
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e) {
+    e.preventDefault();
+    const form = e.currentTarget;
+    setBusy(true);
+    try {
+      await api('/posts', { method: 'POST', ...buildPayload(new FormData(form)) });
+      form.reset();
+      await onPosted();
+    } catch (err) { notify(err.message); }
+    setBusy(false);
+  }
+
+  return (
+    <form className="card" onSubmit={submit}>
+      <textarea name="body" placeholder="بم تفكر؟" required />
+      <input type="file" name="image" accept="image/*" />
+      <div className="row end"><button disabled={busy}>نشر</button></div>
+    </form>
+  );
+}
+
+function PostCard({ post, me, onChanged, onDeleted, askText, notify, showCommentsLink = true }) {
+  const id = idOf(post);
+  const owner = isMine(post.user, me);
+
+  async function edit() {
+    const text = await askText('تعديل البوست', post.body);
+    if (!text) return;
+    try {
+      await api(`/posts/${id}`, { method: 'PUT', body: { body: text } });
+      onChanged();
+    } catch (err) { notify(err.message); }
+  }
+
+  async function remove() {
+    if (!confirm('متأكد إنك عايز تحذف البوست؟')) return;
+    try {
+      await api(`/posts/${id}`, { method: 'DELETE' });
+      (onDeleted ?? onChanged)();
+    } catch (err) { notify(err.message); }
+  }
+
+  return (
+    <article className="card post">
+      <div className="row spread">
+        <strong>{post.user?.name}</strong>
+        <span className="muted">{fmtDate(post.createdAt)}</span>
+      </div>
+      <div className="post-body">{post.body}</div>
+      {post.image && <img src={post.image} alt="" />}
+      <div className="row" style={{ marginTop: 8 }}>
+        {showCommentsLink && <a href={`#/post/${id}`}>التعليقات</a>}
+        {owner && (
+          <>
+            <button className="secondary" onClick={edit}>تعديل</button>
+            <button className="danger" onClick={remove}>حذف</button>
+          </>
+        )}
+      </div>
+    </article>
+  );
+}
+
+function Feed({ only = 'all', me, askText, notify }) {
+  const [posts, setPosts] = useState(null);
+  const [error, setError] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const json = await api(`/posts/feed?only=${only}&page=1&limit=20`);
+      setPosts(json.data?.posts ?? json.data ?? []);
+      setError('');
+    } catch (err) { setError(err.message); }
+  }, [only]);
+
+  useEffect(() => { load(); }, [load]);
+
+  return (
+    <>
+      {only === 'all' && <Composer onPosted={load} notify={notify} />}
+      {error && <p className="error">{error}</p>}
+      {posts === null && !error && <p className="center muted">جاري التحميل…</p>}
+      {posts?.length === 0 && <p className="center muted">مفيش بوستات لسه</p>}
+      {posts?.map(p => (
+        <PostCard key={idOf(p)} post={p} me={me} onChanged={load} askText={askText} notify={notify} />
+      ))}
+    </>
+  );
+}
+
+/* ============================================================
+   تفاصيل البوست والتعليقات
+   ============================================================ */
+function CommentForm({ postId, onPosted, notify }) {
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e) {
+    e.preventDefault();
+    const form = e.currentTarget;
+    setBusy(true);
+    try {
+      await api(`/posts/${postId}/comments`, { method: 'POST', ...buildPayload(new FormData(form)) });
+      form.reset();
+      await onPosted();
+    } catch (err) { notify(err.message); }
+    setBusy(false);
+  }
+
+  return (
+    <form className="card" onSubmit={submit}>
+      <textarea name="content" placeholder="اكتب تعليق…" required />
+      <input type="file" name="image" accept="image/*" />
+      <div className="row end"><button disabled={busy}>إرسال</button></div>
+    </form>
+  );
+}
+
+function CommentItem({ comment, postId, postOwner, me, onChanged, askText, notify }) {
+  const cid = idOf(comment);
+  const owner = isMine(comment.user, me);
+
+  async function edit() {
+    const text = await askText('تعديل التعليق', comment.content ?? comment.body);
+    if (!text) return;
+    try {
+      await api(`/posts/${postId}/comments/${cid}`, { method: 'PUT', body: { content: text } });
+      onChanged();
+    } catch (err) { notify(err.message); }
+  }
+
+  async function remove() {
+    if (!confirm('تحذف التعليق؟')) return;
+    try {
+      await api(`/posts/${postId}/comments/${cid}`, { method: 'DELETE' });
+      onChanged();
+    } catch (err) { notify(err.message); }
+  }
+
+  return (
+    <div className="comment">
+      <div className="row spread">
+        <strong>{comment.user?.name}</strong>
+        <span className="muted">{fmtDate(comment.createdAt)}</span>
+      </div>
+      <div className="post-body">{comment.content ?? comment.body}</div>
+      {comment.image && <img src={comment.image} alt="" />}
+      {(owner || postOwner) && (
+        <div className="row">
+          {owner && <button className="link" onClick={edit}>تعديل</button>}
+          <button className="link danger-text" onClick={remove}>حذف</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PostDetails({ id, me, askText, notify, navigate }) {
+  const [post, setPost] = useState(null);
+  const [comments, setComments] = useState([]);
+  const [error, setError] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const [pj, cj] = await Promise.all([
+        api(`/posts/${id}`),
+        api(`/posts/${id}/comments?page=1&limit=50`),
+      ]);
+      setPost(pj.data?.post ?? pj.data);
+      setComments(cj.data?.comments ?? cj.data ?? []);
+      setError('');
+    } catch (err) { setError(err.message); }
+  }, [id]);
+
+  useEffect(() => { load(); }, [load]);
+
+  if (error) return <div className="card"><p className="error">{error}</p></div>;
+  if (!post) return <p className="center muted">جاري التحميل…</p>;
+
+  const postOwner = isMine(post.user, me);
+
+  return (
+    <>
+      <p><a href="#/">رجوع للرئيسية</a></p>
+      <PostCard post={post} me={me} onChanged={load} onDeleted={() => navigate('')}
+                askText={askText} notify={notify} showCommentsLink={false} />
+      <CommentForm postId={id} onPosted={load} notify={notify} />
+      <div className="card">
+        <h2>التعليقات ({comments.length})</h2>
+        {comments.length === 0 && <p className="muted">لسه مفيش تعليقات</p>}
+        {comments.map(c => (
+          <CommentItem key={idOf(c)} comment={c} postId={id} postOwner={postOwner} me={me}
+                       onChanged={load} askText={askText} notify={notify} />
+        ))}
+      </div>
+    </>
+  );
+}
+
+/* ============================================================
+   البروفايل
+   ============================================================ */
+function Profile({ me, askText, notify }) {
+  if (!me) return <p className="center muted">جاري التحميل…</p>;
+  return (
+    <>
+      <div className="card center">
+        {me.photo && <img className="avatar" src={me.photo} alt="" />}
+        <h2>{me.name}</h2>
+        <p className="muted">{me.email}</p>
+        <a href="#/change-password">تغيير الباسورد</a>
+      </div>
+      <h2>بوستاتي</h2>
+      <Feed only="me" me={me} askText={askText} notify={notify} />
+    </>
+  );
+}
+
+/* ============================================================
+   التطبيق الرئيسي
+   ============================================================ */
+function App() {
+  const hash = useHash();
+  const [page = '', id] = hash.replace(/^#\/?/, '').split('/');
+  const [token, setToken] = useState(localStorage.getItem('token'));
+  const [me, setMe] = useState(null);
+  const [toast, setToast] = useState('');
+  const [modal, setModal] = useState(null);
+
+  const navigate = p => { location.hash = '#/' + p; };
+  const notify = msg => { setToast(msg); setTimeout(() => setToast(''), 3000); };
+  const askText = (title, initial) => new Promise(resolve => setModal({ title, initial, resolve }));
+  const closeModal = value => { modal.resolve(value); setModal(null); };
+
+  const onAuth = t => {
+    localStorage.setItem('token', t);
+    setToken(t);
+    setMe(null);
+    navigate('');
+  };
+  const onTokenRotated = t => { localStorage.setItem('token', t); setToken(t); };
+  const logout = () => {
+    localStorage.removeItem('token');
+    setToken(null);
+    setMe(null);
+    navigate('login');
+  };
+
+  // لو الجلسة انتهت أثناء أي طلب
+  useEffect(() => {
+    const h = () => { setToken(null); setMe(null); navigate('login'); };
+    window.addEventListener('auth-expired', h);
+    return () => window.removeEventListener('auth-expired', h);
+  }, []);
+
+  // تحميل بيانات المستخدم
+  useEffect(() => {
+    if (token && !me) {
+      api('/users/profile-data')
+        .then(j => setMe(j.data?.user ?? j.data))
+        .catch(err => notify(err.message));
+    }
+  }, [token, me]);
+
+  // حماية الصفحات
+  useEffect(() => {
+    if (!token && !PUBLIC_PAGES.includes(page)) navigate('login');
+    if (token && PUBLIC_PAGES.includes(page)) navigate('');
+  }, [token, page]);
+
+  let content;
+  if (!token) {
+    content = page === 'signup' ? <Signup onAuth={onAuth} /> : <Login onAuth={onAuth} />;
+  } else if (page === 'post') {
+    content = <PostDetails key={id} id={id} me={me} askText={askText} notify={notify} navigate={navigate} />;
+  } else if (page === 'profile') {
+    content = <Profile me={me} askText={askText} notify={notify} />;
+  } else if (page === 'change-password') {
+    content = <ChangePassword onTokenRotated={onTokenRotated} notify={notify} navigate={navigate} />;
+  } else {
+    content = <Feed only="all" me={me} askText={askText} notify={notify} />;
+  }
+
+  return (
+    <>
+      <header>
+        <a className="brand" href="#/">Route Posts</a>
+        <nav>
+          {token ? (
+            <>
+              <a href="#/">الرئيسية</a>
+              <a href="#/profile">البروفايل</a>
+              <a href="#/login" onClick={e => { e.preventDefault(); logout(); }}>خروج</a>
+            </>
+          ) : (
+            <>
+              <a href="#/login">دخول</a>
+              <a href="#/signup">حساب جديد</a>
+            </>
+          )}
+        </nav>
+      </header>
+
+      <main>{content}</main>
+
+      {modal && (
+        <TextModal title={modal.title} initial={modal.initial}
+                   onSave={v => closeModal(v)} onCancel={() => closeModal(null)} />
+      )}
+      {toast && <div className="toast">{toast}</div>}
+    </>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
